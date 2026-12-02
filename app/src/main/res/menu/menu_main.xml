@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_open_video"
+        android:title="@string/open_video"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_open_audio"
+        android:title="@string/open_music"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_open_photo"
+        android:title="@string/open_photo"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_open_url"
+        android:title="@string/open_network_url"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_diagnostics"
+        android:title="Display diagnostics"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_stop"
+        android:title="Stop playback"
+        app:showAsAction="never" />
+</menu>
