@@ -2,8 +2,7 @@ package dev.azeez.nexview
 
 import android.app.Presentation
 import android.content.Context
-import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.view.Display
 import android.view.View
@@ -29,11 +28,11 @@ class ExternalPresentation(
 
     private lateinit var photoView: ImageView
     private lateinit var messageView: TextView
+    private var displayedPhotoUri: Uri? = null
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
         window?.setLayout(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT
@@ -72,6 +71,7 @@ class ExternalPresentation(
         if (media == null) {
             playerView.visibility = View.GONE
             photoView.visibility = View.GONE
+            clearDisplayedPhoto()
             showMessage("External display ready\nChoose media on your tablet")
             return
         }
@@ -81,14 +81,23 @@ class ExternalPresentation(
                 playerView.visibility = View.VISIBLE
                 photoView.visibility = View.GONE
                 messageView.visibility = View.GONE
+                clearDisplayedPhoto()
             }
 
             MediaKind.PHOTO -> {
                 playerView.visibility = View.GONE
-                photoView.visibility = View.VISIBLE
-                messageView.visibility = View.GONE
-                val loaded = runCatching { photoView.setImageURI(media.uri) }.isSuccess
-                if (!loaded) {
+                val loaded = if (displayedPhotoUri == media.uri && photoView.drawable != null) {
+                    true
+                } else {
+                    PhotoLoader.display(photoView, media.uri).also { ok ->
+                        displayedPhotoUri = if (ok) media.uri else null
+                    }
+                }
+                if (loaded) {
+                    photoView.visibility = View.VISIBLE
+                    messageView.visibility = View.GONE
+                } else {
+                    photoView.visibility = View.GONE
                     showMessage("Could not load photo")
                 }
             }
@@ -96,6 +105,7 @@ class ExternalPresentation(
             MediaKind.AUDIO -> {
                 playerView.visibility = View.GONE
                 photoView.visibility = View.GONE
+                clearDisplayedPhoto()
                 showMessage("Now playing\n${media.title}")
             }
         }
@@ -107,6 +117,13 @@ class ExternalPresentation(
 
     fun detachPlayer() {
         playerView.player = null
+    }
+
+    private fun clearDisplayedPhoto() {
+        if (displayedPhotoUri != null || photoView.drawable != null) {
+            displayedPhotoUri = null
+            PhotoLoader.clear(photoView)
+        }
     }
 
     private fun showMessage(text: String) {

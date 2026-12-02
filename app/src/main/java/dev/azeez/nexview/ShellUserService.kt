@@ -123,8 +123,12 @@ class ShellUserService : IShellService.Stub() {
                     val activityThread = Class.forName("android.app.ActivityThread")
                     val context = activityThread.getDeclaredMethod("currentApplication")
                         .invoke(null) as? Context
-                        ?: error("Shell service has no application context")
-                    val inputManager = context.getSystemService(InputManager::class.java)
+                    val inputManager = context?.getSystemService(InputManager::class.java)
+                        ?: runCatching {
+                            InputManager::class.java.getDeclaredMethod("getInstance")
+                                .apply { isAccessible = true }
+                                .invoke(null) as? InputManager
+                        }.getOrNull()
                         ?: error("InputManager is unavailable in the shell service")
                     val injectInputEvent = InputManager::class.java.getDeclaredMethod(
                         "injectInputEvent",

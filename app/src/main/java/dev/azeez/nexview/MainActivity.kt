@@ -24,6 +24,7 @@ import android.provider.OpenableColumns
 import android.text.InputType
 import android.util.Log
 import android.view.Display
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -75,6 +76,7 @@ class MainActivity : AppCompatActivity() {
     private var presentationDisplayId: Int = Display.DEFAULT_DISPLAY
 
     private var currentMedia: MediaItemInfo? = null
+    private var displayedTabletPhotoUri: Uri? = null
     private var aspectMode: AspectMode = AspectMode.FIT
     private var isUserSeeking = false
 
@@ -86,6 +88,7 @@ class MainActivity : AppCompatActivity() {
     private var scrollAnchorX = 0f
     private var scrollAnchorY = 0f
     private var isScrolling = false
+    private var wasTwoFingerGesture = false
     private var lastScrollMs = 0L
 
     /**
@@ -104,7 +107,7 @@ class MainActivity : AppCompatActivity() {
     private var lastRelayLogMs = 0L
     private var lastRelayClickMs = 0L
     private var relayButtonDown = false
-    private var relayKeyDownConsumed = false
+    private val consumedRelayKeys = mutableSetOf<Int>()
     private val keyRelayBuffer = StringBuilder()
     private val keyRelayFlusher = Runnable { flushKeyRelay() }
     private var cursorPresentation: CursorPresentation? = null
@@ -175,6 +178,7 @@ class MainActivity : AppCompatActivity() {
      */
     private val rebindShellService = object : Runnable {
         override fun run() {
+            if (isDestroyed || isFinishing) return
             if (shellService != null) return
             if (!isShizukuRunning()) return
             if (runCatching { Shizuku.checkSelfPermission() }.getOrDefault(-1) !=
@@ -306,7 +310,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         binding.btnMouseRelay.isFocusableInTouchMode = true
         binding.btnMouseRelay.setOnCapturedPointerListener { _, event ->
-            handleMouseMotionEvent(event)
+            handleMouseMotionEvent(event, fromCapture = true)
         }
         onBackPressedDispatcher.addCallback(this, exitMirrorModeOnBack)
 
@@ -334,7 +338,10 @@ class MainActivity : AppCompatActivity() {
                         audioSink = sink
                         applyAudioRoute()
                     },
-                    isTabletRoute = { audioRoute == AudioRoute.TABLET }
+                    isTabletRoute = {
+                        audioRoute == AudioRoute.TABLET ||
+                            (audioRoute == AudioRoute.AUTO && resolveAudioDevice(AudioRoute.AUTO) == null)
+                    }
                 )
             )
             .setAudioAttributes(
@@ -348,7 +355,7 @@ class MainActivity : AppCompatActivity() {
             .build()
         binding.tabletPlayer.player = player
 
-        mirrorEnabled = prefs.getBoolean(KEY_MIRROR_DISPLAY, true)
+        mirrorEnabled = prefs.getBoolean(KEY_MIRROR_DISPLAY, false)
 
         audioRoute = runCatching {
             AudioRoute.valueOf(
@@ -356,7 +363,9 @@ class MainActivity : AppCompatActivity() {
             )
         }.getOrDefault(AudioRoute.AUTO)
         applyAudioRoute()
-        handler.postDelayed({ applyAudioRoute() }, 800)
+        handler.postDelayed({
+            if (!isDestroyed && !isFinishing) applyAudioRoute()
+        }, 800)
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -378,7 +387,12 @@ class MainActivity : AppCompatActivity() {
                 Log.i(TAG, "isPlaying=$isPlaying")
                 if (isPlaying) applyAudioRoute()
                 // Keep the tablet mirror in sync with playback state.
-                mirrorPlayer?.playWhenReady = isPlaying
+                mirrorPlayer?.let { mirror ->
+                    if (isPlaying && kotlin.math.abs(mirror.currentPosition - player.currentPosition) > MIRROR_SYNC_DRIFT_MS) {
+                        mirror.seekTo(player.currentPosition)
+                    }
+                    mirror.playWhenReady = isPlaying
+                }
                 updateTransportUi()
             }
 
@@ -410,7 +424,10 @@ class MainActivity : AppCompatActivity() {
                 if (!fromUser) return
                 val duration = player.duration
                 if (duration > 0) {
-                    player.seekTo(duration * progress / PROGRESS_MAX)
+                    val targetMs = duration * progress.toLong() / PROGRESS_MAX
+                    player.seekTo(targetMs)
+                    mirrorPlayer?.seekTo(targetMs)
+                    binding.position.text = formatTime(targetMs)
                 }
             }
 
@@ -420,8 +437,13 @@ class MainActivity : AppCompatActivity() {
 
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 isUserSeeking = false
+                updateTransportUi()
             }
         })
+
+        aspectMode = savedInstanceState?.getString(STATE_ASPECT_MODE)?.let { name ->
+            runCatching { AspectMode.valueOf(name) }.getOrNull()
+        } ?: AspectMode.FIT
 
         binding.aspectGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
@@ -432,7 +454,13 @@ class MainActivity : AppCompatActivity() {
             }
             applyAspectMode()
         }
-        binding.aspectGroup.check(R.id.aspectFit)
+        binding.aspectGroup.check(
+            when (aspectMode) {
+                AspectMode.FIT -> R.id.aspectFit
+                AspectMode.FILL -> R.id.aspectFill
+                AspectMode.CROP -> R.id.aspectCrop
+            }
+        )
 
         binding.audioGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
@@ -499,12 +527,15 @@ class MainActivity : AppCompatActivity() {
         }
         binding.navTouchpad.setOnTouchListener { view, event -> handleTouchpad(view, event) }
 
+        mouseRelayEnabled = prefs.getBoolean(KEY_MOUSE_RELAY, false)
+        restoreMediaState(savedInstanceState)
         updateDisplayStatus()
         updateStage()
-        mouseRelayEnabled = prefs.getBoolean(KEY_MOUSE_RELAY, false)
         syncCursorOverlay()
         syncMousePointerCapture()
-        handleViewIntent(intent)
+        if (savedInstanceState == null) {
+            handleViewIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -517,6 +548,34 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_HANDOFF_PACKAGE, handedOffPackage)
         outState.putString(STATE_HANDOFF_LABEL, handedOffLabel)
+        outState.putString(STATE_ASPECT_MODE, aspectMode.name)
+        currentMedia?.let { media ->
+            outState.putString(STATE_MEDIA_URI, media.uri.toString())
+            outState.putString(STATE_MEDIA_KIND, media.kind.name)
+            outState.putString(STATE_MEDIA_TITLE, media.title)
+            outState.putLong(STATE_MEDIA_POSITION, player.currentPosition.coerceAtLeast(0L))
+            outState.putBoolean(STATE_MEDIA_PLAY_WHEN_READY, player.playWhenReady)
+        }
+    }
+
+    private fun restoreMediaState(savedInstanceState: Bundle?) {
+        val uriString = savedInstanceState?.getString(STATE_MEDIA_URI) ?: return
+        val kindName = savedInstanceState.getString(STATE_MEDIA_KIND) ?: return
+        val title = savedInstanceState.getString(STATE_MEDIA_TITLE) ?: return
+        val kind = runCatching { MediaKind.valueOf(kindName) }.getOrNull() ?: return
+        val media = MediaItemInfo(Uri.parse(uriString), kind, title)
+        val position = savedInstanceState.getLong(STATE_MEDIA_POSITION, 0L)
+        val playWhenReady = savedInstanceState.getBoolean(STATE_MEDIA_PLAY_WHEN_READY, false)
+
+        currentMedia = media
+        if (media.kind != MediaKind.PHOTO) {
+            player.setMediaItem(MediaItem.fromUri(media.uri))
+            player.prepare()
+            if (position > 0L) {
+                player.seekTo(position)
+            }
+            player.playWhenReady = playWhenReady
+        }
     }
 
     override fun onStart() {
@@ -544,6 +603,9 @@ class MainActivity : AppCompatActivity() {
             syncMousePointerCapture()
         } else {
             handler.removeCallbacks(pointerCaptureVerifier)
+            relayButtonDown = false
+            hasLastMousePos = false
+            consumedRelayKeys.clear()
             if (binding.btnMouseRelay.hasPointerCapture()) {
                 binding.btnMouseRelay.releasePointerCapture()
             }
@@ -557,21 +619,32 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(progressUpdater)
         displayManager.unregisterDisplayListener(displayListener)
         unregisterAudioDeviceCallbackIfNeeded()
+        relayButtonDown = false
+        hasLastMousePos = false
+        consumedRelayKeys.clear()
         if (binding.btnMouseRelay.hasPointerCapture()) {
             binding.btnMouseRelay.releasePointerCapture()
         }
         if (player.isPlaying) {
             player.pause()
         }
+        mirrorPlayer?.let { mirror ->
+            if (mirror.isPlaying) {
+                mirror.pause()
+            }
+        }
         flushKeyRelay()
-        // Keep relay cursor overlay state; it will be re-synced on resume.
+        // Keep relay cursor coordinates; dismiss the overlay windows until resume.
+        dismissCursorPresentation()
+        dismissMirrorPresentation()
         dismissPresentation()
         super.onStop()
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(pointerCaptureVerifier)
-        handler.removeCallbacks(rebindShellService)
+        flushKeyRelay()
+        handler.removeCallbacksAndMessages(null)
+        keyRelayBuffer.setLength(0)
         Shizuku.removeBinderReceivedListener(shizukuBinderReceived)
         Shizuku.removeBinderDeadListener(shizukuBinderDead)
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionResult)
@@ -582,9 +655,7 @@ class MainActivity : AppCompatActivity() {
         if (binding.btnMouseRelay.hasPointerCapture()) {
             binding.btnMouseRelay.releasePointerCapture()
         }
-        flushKeyRelay()
-        runCatching { cursorPresentation?.dismiss() }
-        cursorPresentation = null
+        dismissCursorPresentation()
         dismissPresentation()
         dismissMirrorPresentation()
         releaseMirrorPlayer()
@@ -666,6 +737,7 @@ class MainActivity : AppCompatActivity() {
             mime?.startsWith("audio/") == true -> MediaKind.AUDIO
             mime?.startsWith("image/") == true -> MediaKind.PHOTO
             looksLikeAudio(uri.toString()) -> MediaKind.AUDIO
+            looksLikePhoto(uri.toString()) -> MediaKind.PHOTO
             else -> MediaKind.VIDEO
         }
 
@@ -742,7 +814,7 @@ class MainActivity : AppCompatActivity() {
                 val raw = input.text.toString().trim()
                 val uri = Uri.parse(raw)
                 val scheme = uri.scheme?.lowercase()
-                if (scheme != "http" && scheme != "https") {
+                if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
                     Snackbar.make(
                         binding.root,
                         "Enter an http:// or https:// URL",
@@ -762,8 +834,20 @@ class MainActivity : AppCompatActivity() {
         return AUDIO_EXTENSIONS.any { path.endsWith(it) }
     }
 
+    private fun looksLikePhoto(url: String): Boolean {
+        val path = Uri.parse(url).lastPathSegment?.lowercase() ?: return false
+        return PHOTO_EXTENSIONS.any { path.endsWith(it) }
+    }
+
     private fun play(media: MediaItemInfo) {
+        routeChangePending = false
         currentMedia = media
+        if (handedOffPackage != null) {
+            handedOffPackage = null
+            handedOffLabel = null
+            clearPersistedHandoff()
+            refreshExternalDisplay()
+        }
         when (media.kind) {
             MediaKind.PHOTO -> {
                 player.stop()
@@ -799,22 +883,22 @@ class MainActivity : AppCompatActivity() {
         } else {
             if (player.playbackState == Player.STATE_ENDED) {
                 player.seekTo(0)
+                mirrorPlayer?.seekTo(0)
             }
             if (player.playbackState == Player.STATE_IDLE) {
                 player.prepare()
             }
             player.play()
-            if (mirrorEnabled && mirrorPlayer != null) {
-                syncMirrorPlayer()
-            }
         }
     }
 
     private fun stopPlayback() {
+        routeChangePending = false
         player.stop()
         player.clearMediaItems()
         currentMedia = null
-        binding.tabletPhoto.setImageDrawable(null)
+        displayedTabletPhotoUri = null
+        PhotoLoader.clear(binding.tabletPhoto)
         presentation?.render(null, aspectMode)
         updateStage()
     }
@@ -1054,6 +1138,7 @@ class MainActivity : AppCompatActivity() {
         binding.tabletPlayer.resizeMode = aspectMode.resizeMode
         binding.tabletPhoto.scaleType = aspectMode.imageScale
         presentation?.render(currentMedia, aspectMode)
+        mirrorPresentation?.render(currentMedia, aspectMode)
     }
 
     // ---------------------------------------------------------------------
@@ -1083,6 +1168,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             applyAudioRoute()
         }
+        updateStage()
     }
 
     /**
@@ -1099,9 +1185,11 @@ class MainActivity : AppCompatActivity() {
         player.prepare()
         player.seekTo(position)
         player.playWhenReady = playWhenReady
+        mirrorPlayer?.seekTo(position)
     }
 
     private fun applyAudioRoute() {
+        if (isDestroyed || isFinishing) return
         val sink = audioSink ?: return
         val device = resolveAudioDevice(audioRoute)
         Log.i(
@@ -1180,8 +1268,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendMediaKey(keyCode: Int) {
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        val eventTime = SystemClock.uptimeMillis()
+        audioManager.dispatchMediaKeyEvent(
+            KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0)
+        )
+        audioManager.dispatchMediaKeyEvent(
+            KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, keyCode, 0)
+        )
     }
 
     private fun adjustVolume(direction: Int) {
@@ -1385,8 +1478,10 @@ class MainActivity : AppCompatActivity() {
     private fun injectTap(x: Int, y: Int, inputSource: String = "touchscreen") {
         val id = tvDisplayId().toString()
         val size = tvDisplaySize()
-        val tvX = x.coerceIn(0, size.x - 1)
-        val tvY = y.coerceIn(0, size.y - 1)
+        val maxX = (size.x - 1).coerceAtLeast(0)
+        val maxY = (size.y - 1).coerceAtLeast(0)
+        val tvX = x.coerceIn(0, maxX)
+        val tvY = y.coerceIn(0, maxY)
         runShell(
             arrayOf(
                 "input", inputSource, "-d", id, "tap", tvX.toString(), tvY.toString()
@@ -1411,11 +1506,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendNavText() {
         val text = binding.navTextInput.text?.toString().orEmpty()
-        if (text.isBlank()) return
-        runShell(arrayOf("input", "-d", tvDisplayId().toString(), "text", text))
+        if (text.isEmpty()) return
+        runShell(arrayOf("input", "-d", tvDisplayId().toString(), "text", encodeInputText(text)))
         binding.navTextInput.text?.clear()
         Snackbar.make(binding.root, R.string.nav_text_sent, Snackbar.LENGTH_SHORT).show()
     }
+
+    private fun encodeInputText(text: String): String = text.replace(" ", "%s")
 
     private var touchLastX = 0f
     private var touchLastY = 0f
@@ -1434,6 +1531,8 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         val size = tvDisplaySize()
+        val maxX = (size.x - 1).coerceAtLeast(0).toFloat()
+        val maxY = (size.y - 1).coerceAtLeast(0).toFloat()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 (view.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
@@ -1445,6 +1544,7 @@ class MainActivity : AppCompatActivity() {
                 touchMoved = false
                 isTouchDragging = false
                 isScrolling = false
+                wasTwoFingerGesture = false
                 if (!hasRelayCursorPos) {
                     relayCursorX = size.x / 2f
                     relayCursorY = size.y / 2f
@@ -1459,6 +1559,7 @@ class MainActivity : AppCompatActivity() {
                     scrollAnchorX = (event.getX(0) + event.getX(1)) / 2f
                     scrollAnchorY = (event.getY(0) + event.getY(1)) / 2f
                     isScrolling = true
+                    wasTwoFingerGesture = true
                     touchMoved = true
                     lastScrollMs = event.eventTime
                     return true
@@ -1467,7 +1568,19 @@ class MainActivity : AppCompatActivity() {
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                isScrolling = false
+                val remainingCount = event.pointerCount - 1
+                if (remainingCount >= 2) {
+                    val indices = (0 until event.pointerCount).filter { it != event.actionIndex }
+                    val i0 = indices[0]
+                    val i1 = indices[1]
+                    scrollAnchorX = (event.getX(i0) + event.getX(i1)) / 2f
+                    scrollAnchorY = (event.getY(i0) + event.getY(i1)) / 2f
+                } else {
+                    isScrolling = false
+                    val remainingIdx = if (event.actionIndex == 0 && event.pointerCount > 1) 1 else 0
+                    touchLastX = event.getX(remainingIdx)
+                    touchLastY = event.getY(remainingIdx)
+                }
                 return true
             }
 
@@ -1478,13 +1591,19 @@ class MainActivity : AppCompatActivity() {
                     val cx = (event.getX(0) + event.getX(1)) / 2f
                     val cy = (event.getY(0) + event.getY(1)) / 2f
                     val dy = cy - scrollAnchorY
-                    scrollAnchorX = cx
-                    scrollAnchorY = cy
                     if (kotlin.math.abs(dy) > 5f) {
+                        scrollAnchorX = cx
+                        scrollAnchorY = cy
                         lastScrollMs = now
                         injectScrollAtCursor(dy.toInt())
                         Log.i(TAG, "Touchpad scroll dy=${dy.toInt()} tv=(${relayCursorX.toInt()},${relayCursorY.toInt()}) display=${tvDisplayId()}")
                     }
+                    return true
+                }
+                if (wasTwoFingerGesture) {
+                    // Ignore leftover single-finger drift immediately after lifting a scroll finger.
+                    touchLastX = event.x
+                    touchLastY = event.y
                     return true
                 }
                 val dx = event.x - touchLastX
@@ -1498,16 +1617,31 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (isTouchDragging) {
                     val gain = 3.0f
-                    relayCursorX = (relayCursorX + dx * gain).coerceIn(0f, (size.x - 1).toFloat())
-                    relayCursorY = (relayCursorY + dy * gain).coerceIn(0f, (size.y - 1).toFloat())
+                    relayCursorX = (relayCursorX + dx * gain).coerceIn(0f, maxX)
+                    relayCursorY = (relayCursorY + dy * gain).coerceIn(0f, maxY)
                     cursorPresentation?.movePointerPx(relayCursorX.toInt(), relayCursorY.toInt())
                 }
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
-                if (!touchMoved && event.eventTime - touchDownTime < 300L) {
-                    val tvPoint = mapToTv(touchDownX, touchDownY, view)
+                if (!touchMoved && !wasTwoFingerGesture && event.eventTime - touchDownTime < 300L) {
+                    val tvPoint = if (view === binding.root) {
+                        // Mirror mode maps tablet screen touch directly onto the mirrored TV coordinates.
+                        val tablet = tabletDisplaySize()
+                        Point(
+                            (event.rawX / tablet.x.coerceAtLeast(1) * size.x).toInt()
+                                .coerceIn(0, (size.x - 1).coerceAtLeast(0)),
+                            (event.rawY / tablet.y.coerceAtLeast(1) * size.y).toInt()
+                                .coerceIn(0, (size.y - 1).coerceAtLeast(0))
+                        )
+                    } else {
+                        // Touchpad tap clicks at the displayed cursor position.
+                        Point(
+                            relayCursorX.toInt().coerceIn(0, (size.x - 1).coerceAtLeast(0)),
+                            relayCursorY.toInt().coerceIn(0, (size.y - 1).coerceAtLeast(0))
+                        )
+                    }
                     relayCursorX = tvPoint.x.toFloat()
                     relayCursorY = tvPoint.y.toFloat()
                     hasRelayCursorPos = true
@@ -1518,6 +1652,7 @@ class MainActivity : AppCompatActivity() {
                 touchMoved = false
                 isTouchDragging = false
                 isScrolling = false
+                wasTwoFingerGesture = false
                 return true
             }
 
@@ -1525,6 +1660,7 @@ class MainActivity : AppCompatActivity() {
                 isScrolling = false
                 touchMoved = false
                 isTouchDragging = false
+                wasTwoFingerGesture = false
                 return true
             }
         }
@@ -1533,16 +1669,19 @@ class MainActivity : AppCompatActivity() {
 
     /** Inject a vertical scroll at the current TV cursor position. */
     private fun injectScrollAtCursor(dy: Int) {
-        val x = relayCursorX.toInt().coerceIn(0, tvDisplaySize().x - 1)
         val size = tvDisplaySize()
-        val y = relayCursorY.toInt().coerceIn(80, size.y - 81)
+        val maxX = (size.x - 1).coerceAtLeast(0)
+        val maxY = (size.y - 1).coerceAtLeast(0)
+        val x = relayCursorX.toInt().coerceIn(0, maxX)
+        val safeMargin = minOf(80, maxY / 2)
+        val y = relayCursorY.toInt().coerceIn(safeMargin, (maxY - safeMargin).coerceAtLeast(safeMargin))
         val dir = if (dy > 0) 1 else -1
         val distance = (kotlin.math.abs(dy) * 2).coerceIn(120, 420)
         injectSwipe(
             x,
-            (y + dir * distance / 2).coerceIn(0, size.y - 1),
+            (y + dir * distance / 2).coerceIn(0, maxY),
             x,
-            (y - dir * distance / 2).coerceIn(0, size.y - 1),
+            (y - dir * distance / 2).coerceIn(0, maxY),
             180
         )
         Log.i(TAG, "Touchpad scroll injected dy=$dy dir=$dir dist=$distance tv=($x,$y) display=${tvDisplayId()}")
@@ -1551,8 +1690,8 @@ class MainActivity : AppCompatActivity() {
     private fun mapToTv(x: Float, y: Float, view: View): Point {
         val size = tvDisplaySize()
         return Point(
-            (x / view.width.coerceAtLeast(1) * size.x).toInt().coerceIn(0, size.x - 1),
-            (y / view.height.coerceAtLeast(1) * size.y).toInt().coerceIn(0, size.y - 1)
+            (x / view.width.coerceAtLeast(1) * size.x).toInt().coerceIn(0, (size.x - 1).coerceAtLeast(0)),
+            (y / view.height.coerceAtLeast(1) * size.y).toInt().coerceIn(0, (size.y - 1).coerceAtLeast(0))
         )
     }
 
@@ -1615,10 +1754,10 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchGenericMotionEvent(event)
     }
 
-    private fun handleMouseMotionEvent(event: MotionEvent): Boolean {
-        if (!inputRelayActive() ||
-            (event.source and InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE
-        ) {
+    private fun handleMouseMotionEvent(event: MotionEvent, fromCapture: Boolean = false): Boolean {
+        val isMouseSource = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        if (!inputRelayActive() || (!fromCapture && !isMouseSource)) {
             return false
         }
         return when (event.actionMasked) {
@@ -1632,7 +1771,7 @@ class MainActivity : AppCompatActivity() {
                 true
             }
 
-            MotionEvent.ACTION_BUTTON_PRESS -> {
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_DOWN -> {
                 if (!relayButtonDown) {
                     relayButtonDown = true
                     relayButtonPress(event.actionButton)
@@ -1640,7 +1779,7 @@ class MainActivity : AppCompatActivity() {
                 true
             }
 
-            MotionEvent.ACTION_BUTTON_RELEASE -> {
+            MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val handled = relayButtonDown
                 relayButtonDown = false
                 handled
@@ -1657,7 +1796,9 @@ class MainActivity : AppCompatActivity() {
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (inputRelayActive() && relayMouseWheelKey(event)) return true
+        val typingLocally = binding.navTextInput.hasFocus() && !mouseRelayEnabled
         val shouldRelay = inputRelayActive() &&
+            !typingLocally &&
             (event.source and InputDevice.SOURCE_ANY) != 0 &&
             !event.isSystem &&
             event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
@@ -1684,9 +1825,14 @@ class MainActivity : AppCompatActivity() {
         // Prefer raw relative deltas (AXIS_RELATIVE_X/Y): HyperOS's global
         // mouse controller pollutes absolute positions but relative motion
         // survives untouched — this keeps cursor tracking stable on both
-        // halves of the screen.
-        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        // halves of the screen. Sum batched historical samples as well so fast
+        // movements do not drop deltas.
+        var relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        var relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        for (i in 0 until event.historySize) {
+            relX += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, i)
+            relY += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, i)
+        }
         if (relX != 0f || relY != 0f) {
             applyRelayDelta(relX, relY)
             maybeLogRelayInput(event, "capture")
@@ -1727,10 +1873,10 @@ class MainActivity : AppCompatActivity() {
         val tabletSize = tabletDisplaySize()
         val scaleX = size.x.toFloat() / tabletSize.x.coerceAtLeast(1)
         val scaleY = size.y.toFloat() / tabletSize.y.coerceAtLeast(1)
-        relayCursorX = (relayCursorX + dx * gain * scaleX)
-            .coerceIn(0f, (size.x - 1).toFloat())
-        relayCursorY = (relayCursorY + dy * gain * scaleY)
-            .coerceIn(0f, (size.y - 1).toFloat())
+        val maxX = (size.x - 1).coerceAtLeast(0).toFloat()
+        val maxY = (size.y - 1).coerceAtLeast(0).toFloat()
+        relayCursorX = (relayCursorX + dx * gain * scaleX).coerceIn(0f, maxX)
+        relayCursorY = (relayCursorY + dy * gain * scaleY).coerceIn(0f, maxY)
         cursorPresentation?.movePointerPx(relayCursorX.toInt(), relayCursorY.toInt())
     }
 
@@ -1810,8 +1956,8 @@ class MainActivity : AppCompatActivity() {
     private fun injectScrollAtCursor(vertical: Float, horizontal: Float) {
         if (kotlin.math.abs(vertical) < 0.01f && kotlin.math.abs(horizontal) < 0.01f) return
         val size = tvDisplaySize()
-        val x = relayCursorX.toInt().coerceIn(0, size.x - 1)
-        val y = relayCursorY.toInt().coerceIn(0, size.y - 1)
+        val x = relayCursorX.toInt().coerceIn(0, (size.x - 1).coerceAtLeast(0))
+        val y = relayCursorY.toInt().coerceIn(0, (size.y - 1).coerceAtLeast(0))
         val service = shellService ?: return
         val displayId = tvDisplayId()
         shellExecutor.execute {
@@ -1835,9 +1981,10 @@ class MainActivity : AppCompatActivity() {
     private fun relayKeyEvent(event: KeyEvent): Boolean {
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
-                relayKeyDownConsumed = false
+                consumedRelayKeys.remove(event.keyCode)
                 val mapped = when (event.keyCode) {
                     KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "KEYCODE_ENTER"
+                    KeyEvent.KEYCODE_SPACE -> "KEYCODE_SPACE"
                     KeyEvent.KEYCODE_DEL -> "KEYCODE_DEL"
                     KeyEvent.KEYCODE_FORWARD_DEL -> "KEYCODE_FORWARD_DEL"
                     KeyEvent.KEYCODE_DPAD_UP -> "KEYCODE_DPAD_UP"
@@ -1852,11 +1999,12 @@ class MainActivity : AppCompatActivity() {
                 if (mapped != null) {
                     flushKeyRelay()
                     injectKey(mapped)
-                    relayKeyDownConsumed = true
+                    consumedRelayKeys.add(event.keyCode)
                     return true
                 }
                 val unicode = event.getUnicodeChar()
-                if (unicode != 0) {
+                val isCombining = (unicode and KeyCharacterMap.COMBINING_ACCENT) != 0
+                if (unicode >= 0x20 && !isCombining) {
                     keyRelayBuffer.append(unicode.toChar())
                     if (keyRelayBuffer.length >= RELAY_KEY_BATCH) {
                         flushKeyRelay()
@@ -1864,14 +2012,14 @@ class MainActivity : AppCompatActivity() {
                         handler.removeCallbacks(keyRelayFlusher)
                         handler.postDelayed(keyRelayFlusher, RELAY_KEY_FLUSH_MS)
                     }
-                    relayKeyDownConsumed = true
+                    consumedRelayKeys.add(event.keyCode)
                     return true
                 }
                 // Unknown/system key (e.g. volume): let the tablet keep it.
                 return false
             }
 
-            KeyEvent.ACTION_UP -> return relayKeyDownConsumed
+            KeyEvent.ACTION_UP -> return consumedRelayKeys.remove(event.keyCode)
         }
         return false
     }
@@ -1882,7 +2030,7 @@ class MainActivity : AppCompatActivity() {
         keyRelayBuffer.setLength(0)
         if (text.isNotEmpty()) {
             runShell(
-                arrayOf("input", "-d", tvDisplayId().toString(), "text", text)
+                arrayOf("input", "-d", tvDisplayId().toString(), "text", encodeInputText(text))
             )
         }
     }
@@ -1892,6 +2040,8 @@ class MainActivity : AppCompatActivity() {
             mouseRelayEnabled = false
             prefs.edit().putBoolean(KEY_MOUSE_RELAY, false).apply()
             hasLastMousePos = false
+            relayButtonDown = false
+            consumedRelayKeys.clear()
             if (binding.btnMouseRelay.hasPointerCapture()) {
                 binding.btnMouseRelay.releasePointerCapture()
             }
@@ -1916,6 +2066,8 @@ class MainActivity : AppCompatActivity() {
         }
         mouseRelayEnabled = true
         hasLastMousePos = false
+        relayButtonDown = false
+        hasRelayCursorPos = true
         prefs.edit().putBoolean(KEY_MOUSE_RELAY, true).apply()
         val size = tvDisplaySize()
         relayCursorX = size.x / 2f
@@ -2018,8 +2170,9 @@ class MainActivity : AppCompatActivity() {
 
         val mirror = mirrorPlayer
         if (mirror == null) {
+            val defaultDisplay = displayManager.getDisplay(Display.DEFAULT_DISPLAY) ?: return
             val created = ensureMirrorPlayer()
-            val next = ExternalPresentation(this, displayManager.getDisplay(Display.DEFAULT_DISPLAY))
+            val next = ExternalPresentation(this, defaultDisplay)
             next.setOnDismissListener {
                 if (mirrorPresentation === next) {
                     mirrorPresentation = null
@@ -2032,6 +2185,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: WindowManager.InvalidDisplayException) {
                 Log.w(TAG, "Tablet mirror presentation rejected by display ${Display.DEFAULT_DISPLAY}", e)
                 runCatching { next.dismiss() }
+                releaseMirrorPlayer()
                 return
             }
             mirrorPresentation = next
@@ -2040,6 +2194,8 @@ class MainActivity : AppCompatActivity() {
             next.render(currentMedia, aspectMode)
             next.attachPlayer(created)
             syncMirrorPlayer()
+        } else {
+            mirrorPresentation?.render(currentMedia, aspectMode)
         }
     }
 
@@ -2078,11 +2234,14 @@ class MainActivity : AppCompatActivity() {
                     .setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                     .build(),
-                true
+                false
             )
-            .setHandleAudioBecomingNoisy(true)
             .build()
-        // The mirror is silent: audio stays on the TV / HDMI output.
+        // The mirror is silent and must not steal audio focus or open an AudioTrack.
+        created.trackSelectionParameters = created.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .build()
         created.setVolume(0f)
         mirrorPlayer = created
         return created
@@ -2098,7 +2257,7 @@ class MainActivity : AppCompatActivity() {
         if (mirror.mediaItemCount > 0) {
             runCatching { mirror.stop() }
         }
-        mirror.setMediaItem(MediaItem.fromUri(media.uri.toString()))
+        mirror.setMediaItem(MediaItem.fromUri(media.uri))
         mirror.prepare()
         mirror.playWhenReady = player.playWhenReady
         mirror.seekTo(player.currentPosition)
@@ -2111,16 +2270,14 @@ class MainActivity : AppCompatActivity() {
      */
     private fun syncCursorOverlay() {
         val external = findExternalDisplay()
-        val shouldShow = mouseRelayEnabled ||
-            (handedOffPackage != null && shellService != null) ||
-            (mirrorEnabled && handedOffPackage == null && shellService != null && findExternalDisplay() != null)
+        val hasShell = shellService != null
+        val shouldShow = hasShell && (
+            mouseRelayEnabled ||
+                handedOffPackage != null ||
+                (mirrorEnabled && handedOffPackage == null)
+            )
         if (!shouldShow || external == null) {
-            cursorPresentation?.let { current ->
-                runCatching { current.dismiss() }
-                    .onFailure { Log.w(TAG, "Cursor overlay dismissal failed", it) }
-            }
-            cursorPresentation = null
-            cursorPresentationDisplayId = Display.DEFAULT_DISPLAY
+            dismissCursorPresentation()
             return
         }
         if (!hasRelayCursorPos) {
@@ -2133,7 +2290,7 @@ class MainActivity : AppCompatActivity() {
             cursorPresentation?.movePointerPx(relayCursorX.toInt(), relayCursorY.toInt())
             return
         }
-        cursorPresentation?.let { runCatching { it.dismiss() } }
+        dismissCursorPresentation()
         val next = CursorPresentation(this, external)
         try {
             next.show()
@@ -2149,6 +2306,15 @@ class MainActivity : AppCompatActivity() {
         next.movePointerPx(relayCursorX.toInt(), relayCursorY.toInt())
     }
 
+    private fun dismissCursorPresentation() {
+        cursorPresentation?.let { current ->
+            runCatching { current.dismiss() }
+                .onFailure { Log.w(TAG, "Cursor overlay dismissal failed", it) }
+        }
+        cursorPresentation = null
+        cursorPresentationDisplayId = Display.DEFAULT_DISPLAY
+    }
+
     /**
      * Presentation that draws only the relayed mouse cursor. FLAG_SECURE is
      * required because the HDMI display is protected; the window flags keep
@@ -2157,7 +2323,7 @@ class MainActivity : AppCompatActivity() {
     private class CursorPresentation(context: Context, display: Display) :
         Presentation(ContextThemeWrapper(context, R.style.Theme_NexView), display) {
 
-        private val cursorView = CursorView(context)
+        private val cursorView by lazy { CursorView(this.context) }
         val displayId: Int = display.displayId
 
         init {
@@ -2365,8 +2531,23 @@ class MainActivity : AppCompatActivity() {
             if (media == null) View.VISIBLE else View.GONE
         binding.tabletStageMessage.text = getString(R.string.stage_idle)
 
-        if (showPhotoLocally) {
-            media?.let { runCatching { binding.tabletPhoto.setImageURI(it.uri) } }
+        val photoMedia = if (showPhotoLocally) media else null
+        if (photoMedia != null) {
+            val loaded = if (displayedTabletPhotoUri == photoMedia.uri && binding.tabletPhoto.drawable != null) {
+                true
+            } else {
+                PhotoLoader.display(binding.tabletPhoto, photoMedia.uri).also { ok ->
+                    displayedTabletPhotoUri = if (ok) photoMedia.uri else null
+                }
+            }
+            if (!loaded) {
+                binding.tabletPhoto.visibility = View.GONE
+                binding.tabletStageMessage.visibility = View.VISIBLE
+                binding.tabletStageMessage.text = "Could not load photo"
+            }
+        } else if (displayedTabletPhotoUri != null || binding.tabletPhoto.drawable != null) {
+            displayedTabletPhotoUri = null
+            PhotoLoader.clear(binding.tabletPhoto)
         }
 
         binding.mediaTitle.text = media?.title ?: getString(R.string.no_media)
@@ -2581,6 +2762,12 @@ class MainActivity : AppCompatActivity() {
         private const val PROGRESS_INTERVAL_MS = 500L
         private const val STATE_HANDOFF_PACKAGE = "handoff_package"
         private const val STATE_HANDOFF_LABEL = "handoff_label"
+        private const val STATE_ASPECT_MODE = "aspect_mode"
+        private const val STATE_MEDIA_URI = "media_uri"
+        private const val STATE_MEDIA_KIND = "media_kind"
+        private const val STATE_MEDIA_TITLE = "media_title"
+        private const val STATE_MEDIA_POSITION = "media_position"
+        private const val STATE_MEDIA_PLAY_WHEN_READY = "media_play_when_ready"
         private const val PREFS_NAME = "mipad_media_settings"
         private const val KEY_AUDIO_ROUTE = "audio_route"
         private const val KEY_HANDOFF_PACKAGE = "handoff_package"
@@ -2595,6 +2782,7 @@ class MainActivity : AppCompatActivity() {
         private const val RELAY_JUMP_PX = 200f
         private const val RELAY_CLICK_DEDUPE_MS = 80L
         private const val POINTER_CAPTURE_CHECK_MS = 300L
+        private const val MIRROR_SYNC_DRIFT_MS = 500L
 
         private const val RELAY_KEY_BATCH = 8
         private const val RELAY_KEY_FLUSH_MS = 150L
@@ -2602,6 +2790,9 @@ class MainActivity : AppCompatActivity() {
 
         private val AUDIO_EXTENSIONS = listOf(
             ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav", ".opus"
+        )
+        private val PHOTO_EXTENSIONS = listOf(
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif"
         )
     }
 
@@ -2648,14 +2839,18 @@ class MainActivity : AppCompatActivity() {
 
         override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
             val inputChannels = inputAudioFormat.channelCount
+            val supportedEncoding = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
+                inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+            val outputFormat = AudioProcessor.AudioFormat(
+                inputAudioFormat.sampleRate,
+                2,
+                inputAudioFormat.encoding
+            )
             val shouldDownmix = downmixEnabled() && inputChannels > 2 &&
-                inputAudioFormat.encoding == C.ENCODING_PCM_16BIT
+                supportedEncoding &&
+                AudioMixingUtil.canMix(inputAudioFormat, outputFormat)
             matrix = if (shouldDownmix) stereoDownmixMatrix(inputChannels) else null
-            return if (shouldDownmix) {
-                AudioProcessor.AudioFormat(inputAudioFormat.sampleRate, 2, C.ENCODING_PCM_16BIT)
-            } else {
-                AudioProcessor.AudioFormat.NOT_SET
-            }
+            return if (shouldDownmix) outputFormat else AudioProcessor.AudioFormat.NOT_SET
         }
 
         override fun queueInput(inputBuffer: ByteBuffer) {
